@@ -196,7 +196,7 @@ QR_MAX_SCALE_PIXELS = 12_000_000     # 放大后位图像素预算（约 36MB/�
 QR_SHARPEN_SIGMA = 1.6
 
 # 软件自身版本与 GitHub 更新源（公开仓库，更新检查无需鉴权）
-__VERSION__ = "5.10.0"
+__VERSION__ = "5.11.0"
 
 
 USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
@@ -241,10 +241,16 @@ USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
    配合文件名一眼看出是第几份），金额类列均为纯数字（无千分位、可直接求和与二次计算）。
    「是否重复」列不再只标「是」，而是**互指序号**（如「与序号3、5重复」），
    同一票号各有几张、分别是第几份一眼可见（编号与最左「序号」列一致）。
+   「是否重复」右侧另有 5 列住院信息：**票据类型**（门诊 / 住院）、**住院号**、
+   **住院日期范围**、**住院天数**、**住院统计**（采用 / 舍弃，仅针对日期统计，
+   不代表票被丢弃）。识别不到住院信息的票（如门诊票）这几列留空。
    表格右侧是两块汇总：
    - 左块「统计（剔重后）」：票据张数 / 合计总金额 / 合计总统筹金额 /
-     〔合计大病保险支付〕/〔合计医疗救助支付〕/ 可赔付金额
-     —— **全部按“剔除重复票据”之后的口径统计**（同一票号只算第 1 张）。
+     〔合计大病保险支付〕/〔合计医疗救助支付〕/ 可赔付金额 / 住院票张数 /
+     计入统计住院票数 / 住院次数 / 总住院天数
+     —— 金额与张数**全部按“剔除重复票据”之后的口径统计**（同一票号只算第 1 张）。
+     「住院票张数」是票口径（含被判重复的票）；「计入统计住院票数」是判重后
+     真正参与日期统计的票；「住院次数」是日期并集的连续段数。
    - 右块「重复票据」：重复票据张数 / 重复票据金额合计 / 重复票据统筹合计 /
      〔重复票据大病保险支付合计〕/〔重复票据医疗救助支付合计〕
      —— 只统计**多出来的份**（同一票号第 2 张及以后），首张不重复计入。
@@ -257,6 +263,17 @@ USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
    - 重复判定在**软件内部**完成，不依赖 Excel 公式比较票号：票据号码常有 15 位以上，
      而表格软件的 COUNTIF / SUMIF 会把「数字样文本」按数字比较、只保留 15 位有效数字，
      会导致重复判定整体失效（详见更新记录 v4.9.0）。
+   - 住院天数 = 「出院日期 − 入院日期」，**出院当天不计**；多张票覆盖同一段住院期间时
+     **同一天只算一次**。所以「住院天数」列各行相加可能大于「总住院天数」——
+     例如三张票分别 5、9、9 天，合计是 14 天、住院 1 次，而不是 5+9+9=23，这是正确结果。
+     「住院天数」「住院统计」两列表头带批注，鼠标悬停即可看到口径说明。
+   - 重复票判定：**交款人 + 住院号 + 住院日期区间 + 金额合计** 四项全部相同才算重复，
+     只计一次；住院期间分次结算（日期或金额不同）的票两张都保留、日期取并集。
+     住院号或交款人识别失败的票不参与判重，不会被误删。
+   - 另生成工作表「发票明细汇总」：把每张票的收费明细**逐条**列出（品名 / 单位 /
+     数量 / 金额 / 备注），按票分组、票头行带票号与交款人；门诊票与住院票都支持，
+     住院票的床位费、化验费、西药费等都能看到单条金额。该表是**事实记录**——
+     被判为重复的票、重复导入的份，明细一律照常输出。不需要可在处理选项里取消勾选。
 7. 处理结束后，弹出「识别结果统计」：总计识别图片数、成功下载 PDF、识别但未下载、
    未识别、其它各多少张，并附本次耗时与平均每张耗时，方便核对处理结果。
 8. 日志区右上角提供「清空日志」按钮，一键清空历史日志，便于开始下一个任务。
@@ -294,6 +311,7 @@ USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
    - 处理完成后打开文件夹
    - 将下载的 PDF 转换为图片（JPG，长边 2000px）
    - 处理完成后汇总发票（生成 Excel）
+   - 同时导出「发票明细汇总」sheet（含住院统计）
 4. 点「▶ 开始处理」（主界面整行的大按钮），进度卡与日志区实时显示处理进度：
    进度条上方左侧是「正在处理 x / y 份」、右侧是「已用 mm:ss」，日志区每 3 秒
    报一次「已完成 x / y 张」，卡住也能一眼看出还在跑。
@@ -382,6 +400,33 @@ USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
 
 CHANGELOG_TEXT = """发票二维码识别下载工具 · 更新记录
 ================================
+
+2026-11-28  v5.11.0
+- **新增「发票明细汇总」工作表**：汇总 Excel 里多一张表，把每张票的收费明细**逐条**
+  列出来 —— 品名、单位、数量、金额、备注，按票分组、票头行带票号与交款人。
+  门诊票和住院票都支持，住院票的床位费、化验费、西药费等都能看到单条金额。
+  明细金额与票面金额逐张核对一致（8 张样本全部对上）。
+  处理界面对应新增勾选项「同时导出「发票明细汇总」sheet（含住院统计）」，默认勾选。
+- **汇总表新增 5 列住院信息**：票据类型（门诊 / 住院）、住院号、住院日期范围、
+  住院天数、住院统计（采用 / 舍弃，仅针对日期统计，不代表票被丢弃）。
+  位置在「是否重复」列右侧；门诊票这四列留空。
+- **统计区新增 4 项住院指标**：住院票张数（含被判重复的票）、计入统计住院票数、
+  住院次数、总住院天数。
+- **住院天数怎么算（请留意，容易误会）**：单张票按「出院日期 − 入院日期」计算，
+  出院当天不计；多张票覆盖同一段住院期间时**同一天只算一次**。
+  所以「住院天数」列各行相加可能大于合计 —— 例如三张票分别 5、9、9 天，
+  合计是 14 天、住院 1 次，而不是 5+9+9=23。这是正确结果，不是算错。
+  「住院天数」「住院统计」两列表头已加批注说明该口径。
+- **重复票怎么判**：交款人、住院号、住院日期区间、金额合计**四项全部相同**才算重复票，
+  只计一次；住院期间分次结算（时间或金额不同）的票两张都保留，日期取并集。
+  住院号或交款人识别不出来的票不参与判重，绝不会被误删。
+- **修复「部分票据的收费明细读不出来」**：门诊票的明细以前只有品名、没有金额；
+  横版三联的汇总联（例如只有一行「其他住院费用」的票）以前整页被跳过、明细为空白。
+  现在三种版面都能正确归列，门诊与住院票的明细金额全部与票面金额一致。
+- **兼容性提示**：汇总表因新增 5 列，右侧两块统计的位置整体右移 5 列
+  （原 L/M 列变为 Q/R 列，以票据类型等列数推算）。若你用 Excel 公式、脚本或
+  透视表**按列字母**读取汇总表，请相应调整；按表头名称读取则不受影响。
+  新增的工作表只追加在原有「发票汇总」表之后，原表名称与列序不变。
 
 2026-11-14  v5.10.0
 - **修复「新发票被跳过、PDF 里装的是上一张票」的严重问题**：以前如果你把发票图片
@@ -3216,6 +3261,7 @@ def process_folder(
     preconvert: bool = True,
     recursive: bool = True,
     targets: "list | None" = None,
+    detail: bool = True,
 ):
     """处理整个文件夹（对外入口）。
 
@@ -3301,7 +3347,7 @@ def process_folder(
             sub = _process_folder_impl(
                 target, False, convert_pdf, summarize, log_queue,
                 cancel=cancel, workers=workers, preconvert=preconvert,
-                base_done=base_done, grand_total=grand_total,
+                base_done=base_done, grand_total=grand_total, detail=detail,
             ) or _zero_stats(workers)
             for key in _SUMMABLE_STATS:
                 agg[key] += sub.get(key, 0) or 0
@@ -3443,6 +3489,7 @@ def process_files(
     cancel: "CancelToken | None" = None,
     workers: int = DEFAULT_WORKERS,
     preconvert: bool = True,
+    detail: bool = True,
 ):
     """「文件导入」的处理入口：先把 PDF 转成同名文件夹里的图片，再逐个走图片流程。
 
@@ -3519,7 +3566,7 @@ def process_files(
         process_folder(
             root, open_after, convert_pdf, summarize, log_queue,
             cancel=cancel, workers=workers, preconvert=preconvert,
-            targets=folders,
+            targets=folders, detail=detail,
         )
     except Exception as e:
         log(f"处理文件时出现未预期的错误，本次任务已中止：{e}")
@@ -3537,6 +3584,7 @@ def _process_folder_impl(
     preconvert: bool = True,
     base_done: int = 0,
     grand_total: int = 0,
+    detail: bool = True,
 ):
     """处理**单个**文件夹：每张图片一个任务并发执行，结果由本线程统一汇总。
 
@@ -3802,7 +3850,7 @@ def _process_folder_impl(
     elif summarize:
         log("--- 开始汇总发票 ---")
         try:
-            out = summarize_invoices(pdf_dir, log=log)
+            out = summarize_invoices(pdf_dir, log=log, detail=detail)
             if out:
                 log(f"发票汇总已生成：{os.path.basename(out)}")
         except Exception as e:
@@ -3832,6 +3880,9 @@ class InvoiceQrToolApp:
         self.open_after_var = tk.BooleanVar(value=True)
         self.convert_pdf_var = tk.BooleanVar(value=True)
         self.summarize_var = tk.BooleanVar(value=True)
+        # 「发票明细汇总」sheet（收费明细逐条）。默认勾选；取消勾选只影响这张 sheet，
+        # 汇总表本身的列结构不变（住院五列属于「是否重复」之后的既有布局）。
+        self.detail_var = tk.BooleanVar(value=True)
         # 进度卡左侧的状态文案。沿用 progress_var 这个变量名：外部脚本与自测
         # 一直是按这个名字读界面状态的。
         self.progress_var = tk.StringVar(value="就绪")
@@ -3967,8 +4018,11 @@ class InvoiceQrToolApp:
         K.RoundCheck(grid, sk, "处理完成后汇总发票（Excel）",
                      self.summarize_var).grid(row=0, column=1, sticky="w",
                                               padx=(K.u(40), 0), pady=K.u(2))
+        K.RoundCheck(grid, sk, "同时导出「发票明细汇总」sheet（含住院统计）",
+                     self.detail_var).grid(row=1, column=0, columnspan=2,
+                                           sticky="w", pady=K.u(2))
         K.RoundCheck(grid, sk, "将下载的 PDF 转换为图片（JPG，长边 2000px）",
-                     self.convert_pdf_var).grid(row=1, column=0, columnspan=2,
+                     self.convert_pdf_var).grid(row=2, column=0, columnspan=2,
                                                 sticky="w", pady=K.u(2))
 
     def _build_actions(self, parent):
@@ -4390,7 +4444,8 @@ class InvoiceQrToolApp:
                 self.summarize_var.get(),
                 self.log_queue,
             ),
-            kwargs={"cancel": self.cancel_token, "workers": DEFAULT_WORKERS},
+            kwargs={"cancel": self.cancel_token, "workers": DEFAULT_WORKERS,
+                    "detail": self.detail_var.get()},
             daemon=True,
         )
         self.worker_thread.start()
