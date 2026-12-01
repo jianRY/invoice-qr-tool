@@ -1049,8 +1049,10 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     _MONEY_FMT = "0.00"
 
     # ---- 列布局（全部按列名定位，增删列都不需要改硬编码列号）----
-    #   序号 | 明细列 … | 是否重复 | 住院五列 | 间隔 | 左块「统计（剔重后）」标签/数值
-    #        | 间隔 | 右块「重复票据」标签/数值 | 辅助列（隐藏）
+    #   序号 | 明细列 … | 是否重复 | 住院五列 | 间隔 | 统计区标签/数值 | 辅助列（隐藏）
+    #   统计区**两块上下排列**：上「统计（剔重后）」，空 1 行，下「重复票据」。
+    #   ⚠️ 两块共用同一对列（不再各占一对）：字段多起来时右侧不会越铺越宽，
+    #      打印/截图也不会被切成两半。
     cond_in_table = [f for f in _SUMMARY_COND_FIELDS if f in include_cond]
     headers = ([_SEQ_FIELD] + list(_SUMMARY_BASE_FIELDS) + cond_in_table
                + ["是否重复"] + list(_SUMMARY_HOSP_FIELDS))
@@ -1068,10 +1070,9 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     money_fields = [f for f in data_fields
                     if f not in _TEXT_FIELDS and f != _DAYS_FIELD]
     deduct_fields = [f for f in _DEDUCT_FIELDS if f in col_of]
-    # 两个统计块 + 隐藏在它们右侧的辅助列，列号全部由数据列数推算
-    stat_label_col, stat_val_col = ncols + 2, ncols + 3      # 左块「统计（剔重后）」
-    dup_label_col, dup_val_col = ncols + 5, ncols + 6        # 右块「重复票据」
-    aux_col_idx = ncols + 7                                  # 辅助列（隐藏）
+    # 统计区（上下两块共用同一对列）+ 隐藏在它们右侧的辅助列，列号全部由数据列数推算
+    stat_label_col, stat_val_col = ncols + 2, ncols + 3      # 统计区「标签 / 数值」两列
+    aux_col_idx = ncols + 4                                  # 辅助列（隐藏）
     aux_col = get_column_letter(aux_col_idx)
 
     wb = Workbook()
@@ -1090,7 +1091,7 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     # 5+9+9=23 而「总住院天数」是 14，第一反应必然是「算错了」。
     _cmt = Comment(
         "本票自身住院区间天数：入院日起算、出院日不计（[入院, 出院)）。\n\n"
-        "「总住院天数」（见右侧统计块）按日期去重统计：同一住院期间被多张票覆盖时，\n"
+        "「总住院天数」（见右侧统计区上块）按日期去重统计：同一住院期间被多张票覆盖时，\n"
         "同一天只算一次，所以本列各行之和会大于「总住院天数」（例：5+9+9=23，总天数 14）。\n"
         "这不是漏算，是同一批日期不应重复计入。", "InvoiceQR")
     _cmt.width, _cmt.height = 330, 140
@@ -1202,23 +1203,23 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     #    ② 「住院天数」列更没法合计：行级是每票自身天数，跨票/跨患者去重后
     #       总天数会**小于**该列之和（5+9+9=23 而总住院天数是 14），
     #       写 SUM 必错，写静态值又和上面那行「合计」语义冲突。
-    #    ③ 张数、金额、天数、次数现在全部收敛到右侧两块（左块剔重后 / 右块重复份），
+    #    ③ 张数、金额、天数、次数现在全部收敛到统计区（上块剔重后 / 下块重复份），
     #       口径单一、逐项可核对，不需要底部再来一行。
     #    ⇒ 用户要求「任何场景、数据量、输出格式下都不再输出合计行」，此处即唯一出口；
     #      不要再按 `last + 1` 追加行，也不要恢复 SUM 汇总行。
-    #    `last` 仍是**最后一个数据行**，两个统计块的 SUMIF / COUNTIF 区间只覆盖数据行。
+    #    `last` 仍是**最后一个数据行**，统计区的 SUMIF / COUNTIF 区间只覆盖数据行。
     last = ws.max_row
 
-    # ---- 两个统计块（列号由数据列数推算；行号先按标签顺序算好，再拼公式）----
+    # ---- 统计区两块（列号由数据列数推算；行号先按标签顺序算好，再拼公式）----
     stat_vcol = get_column_letter(stat_val_col)
-    dup_vcol = get_column_letter(dup_val_col)
+    dup_vcol = stat_vcol                               # 两块上下排列，数值列是同一列
     stat_first_row = 2                                # 第 1 行是块标题，数据从第 2 行起
     amount_col = col_letter[_AMOUNT_FIELD]
     aux_rng = f"{aux_col}2:{aux_col}{last}"           # 辅助列（仅数据行区间）
     first_crit = f'"{_AUX_FIRST}"'
     tag_crit = f'"{_AUX_TAG}"'
 
-    # 左块「统计（剔重后）」：**每一项都只统计「首份」** —— 即剔除重复票据之后的口径。
+    # 上块「统计（剔重后）」：**每一项都只统计「首份」** —— 即剔除重复票据之后的口径。
     left_labels = (["票据张数", "合计总金额"]
                    + [_total_label(f) for f in deduct_fields]
                    + ["可赔付金额",
@@ -1265,7 +1266,7 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     left_items.append(("住院次数", total_segs))
     left_items.append(("总住院天数", total_days))
 
-    # 右块「重复票据」：只累计「重复份」（同票号第 2 张及以后），首张不重复计入
+    # 下块「重复票据」：只累计「重复份」（同票号第 2 张及以后），首张不重复计入
     right_items = [
         ("重复票据张数", f"=COUNTIF({aux_rng},{tag_crit})"),
         ("重复票据金额合计",
@@ -1278,22 +1279,27 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
 
     count_labels = ("票据张数", "重复票据张数",
                     "住院票张数", "计入统计住院票数", "住院次数", "总住院天数")
-    for lcol, vcol, title, items in (
-            (stat_label_col, stat_val_col, "统计（剔重后）", left_items),
-            (dup_label_col, dup_val_col, "重复票据", right_items)):
-        for col, text in ((lcol, title), (vcol, "数值")):
-            tc = ws.cell(row=1, column=col, value=text)
+    # 上下排列：上块从第 1 行（块标题）起，最后一项落在 stat_first_row+len-1 行；
+    # 空 1 行后接下块标题，所以下块标题行 = 上块末行 + 2。
+    left_last_row = stat_first_row + len(left_items) - 1
+    dup_title_row = left_last_row + 2                 # 两块之间留 1 个空行
+    dup_first_row = dup_title_row + 1                 # 下块数据起始行（写缓存值要用）
+    for title_row, title, items in (
+            (1, "统计（剔重后）", left_items),
+            (dup_title_row, "重复票据", right_items)):
+        for col, text in ((stat_label_col, title), (stat_val_col, "数值")):
+            tc = ws.cell(row=title_row, column=col, value=text)
             tc.fill = _SUMMARY_FILL
             tc.font = _SUMMARY_FONT
             tc.alignment = _SUMMARY_CENTER
             tc.border = _SUMMARY_BORDER
         for i, (label, formula) in enumerate(items):
-            rrow = stat_first_row + i
-            lc = ws.cell(row=rrow, column=lcol, value=label)
+            rrow = title_row + 1 + i
+            lc = ws.cell(row=rrow, column=stat_label_col, value=label)
             lc.font = Font(bold=True, color="1F4E78")
             lc.alignment = Alignment(horizontal="left", vertical="center")
             lc.border = _SUMMARY_BORDER
-            vc = ws.cell(row=rrow, column=vcol, value=formula)
+            vc = ws.cell(row=rrow, column=stat_val_col, value=formula)
             vc.font = Font(bold=True)
             vc.alignment = _SUMMARY_CENTER
             vc.border = _SUMMARY_BORDER
@@ -1309,8 +1315,8 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     #    插 5 个宽度，否则从「是否重复」开始后面每一列的宽度都会串到隔壁列去。
     # 是否重复 | 票据类型 | 住院号 | 住院日期范围 | 住院天数 | 住院统计
     widths += [18, 10, 14, 26, 10, 10]
-    # 间隔 | 左块标签 | 左块数值 | 间隔 | 右块标签 | 右块数值 | 辅助列
-    widths += [3, 30, 18, 3, 26, 18, 10]
+    # 间隔 | 统计区标签 | 统计区数值 | 辅助列（隐藏）
+    widths += [3, 30, 18, 10]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.column_dimensions[aux_col].hidden = True
@@ -1339,9 +1345,11 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     for i, v in enumerate(left_values):
         cache[f"{stat_vcol}{stat_first_row + i}"] = (
             round(v, 2) if isinstance(v, float) else v, False)
+    # 下块「重复票据」的缓存值要写在它**自己的**起始行（dup_first_row），
+    # 不能再用 stat_first_row —— 否则会盖掉上块前几项的数值。
     right_values = [len(tag_rows), tag_amount] + [tag_deduct[f] for f in deduct_fields]
     for i, v in enumerate(right_values):
-        cache[f"{dup_vcol}{stat_first_row + i}"] = (
+        cache[f"{dup_vcol}{dup_first_row + i}"] = (
             round(v, 2) if isinstance(v, float) else v, False)
     # 注：不再有「合计行」的缓存值 —— 该行已取消（见上面的说明）。
 
