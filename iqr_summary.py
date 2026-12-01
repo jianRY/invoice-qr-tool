@@ -564,8 +564,9 @@ def _inpatient_stats(rows, aux_flags, log=print):
         每个日期只计一次；不同患者的同一天绝不合并（各算各的）。
         天数＝并集元素数，次数＝并集的连续段数。
 
-    ⚠️ 「住院天数」列写的是**每票自身**的区间天数，所以合计**必然不等于**该列之和，
-       只能用这里 R1 算出的静态值 —— 该列一写 SUM 就会偏大。
+    ⚠️ 「住院天数」列写的是**每票自身**的区间天数，所以「总住院天数」**必然不等于**
+       该列之和，只能用这里 R1 算出的静态值 —— 该列一写 SUM 就会偏大。
+       （汇总表也不再输出底部「合计」行，正是为了不给出这个必然对不上的数。）
     """
     groups = {}
     for i, r in enumerate(rows):
@@ -1058,9 +1059,10 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     ncols = len(headers)
     col_of = {name: i + 1 for i, name in enumerate(headers)}
     col_letter = {name: get_column_letter(c) for name, c in col_of.items()}
-    # 金额类列（金额合计 + 各支付列）：写数字、套两位小数格式、合计行求和。
+    # 金额类列（金额合计 + 各支付列）：写数字、套两位小数格式，供统计块 SUMIF 引用。
     # ⚠️ 住院天数是**整数**、不是金额：必须显式排除，否则会被套上 0.00、
-    #    合计行生成 SUM（跨票去重后合计会小于行级之和，SUM 必错）。
+    #    在表格软件里看起来像一个「可以求和的金额列」，用户一拖 SUM 就会得到
+    #    跨票去重后的错误值（总天数小于行级之和）。
     _TEXT_FIELDS = (_SEQ_FIELD, "文件名", "交款人", "票据号码", "开票日期",
                     _TYPE_FIELD, _HOSP_NO_FIELD, _RANGE_FIELD, _PICK_FIELD)
     money_fields = [f for f in data_fields
@@ -1084,12 +1086,12 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
         cell.alignment = _SUMMARY_CENTER
         cell.border = _SUMMARY_BORDER
 
-    # 表头批注：说明「为什么行级天数加起来比合计大」。不写清楚，用户看到
-    # 5+9+9=23 而合计 14，第一反应必然是「算错了」。
+    # 表头批注：说明「为什么行级天数加起来比总住院天数大」。不写清楚，用户看到
+    # 5+9+9=23 而「总住院天数」是 14，第一反应必然是「算错了」。
     _cmt = Comment(
         "本票自身住院区间天数：入院日起算、出院日不计（[入院, 出院)）。\n\n"
-        "「总住院天数」按日期去重统计：同一住院期间被多张票覆盖时，同一天只算一次，\n"
-        "所以合计会小于本列各行之和（例：5+9+9=23，合计 14）。\n"
+        "「总住院天数」（见右侧统计块）按日期去重统计：同一住院期间被多张票覆盖时，\n"
+        "同一天只算一次，所以本列各行之和会大于「总住院天数」（例：5+9+9=23，总天数 14）。\n"
         "这不是漏算，是同一批日期不应重复计入。", "InvoiceQR")
     _cmt.width, _cmt.height = 330, 140
     ws.cell(row=1, column=col_of[_DAYS_FIELD]).comment = _cmt
@@ -1192,31 +1194,20 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
         # 首张已计入「统计（剔重后）」各项，明细行本身全部保留、不做删改。
         ws.cell(row=row_idx, column=aux_col_idx, value=aux_flags[i])
 
+    # ---- 数据末行：**到此为止，不再追加任何「合计」行** ----
+    # ⚠️ 汇总表**故意不输出底部「合计」行**（自本版起永久取消）。原因不是嫌麻烦：
+    #    ① 同一批数字会有两套口径 —— 底部合计是「行级全部相加（不剔重）」，
+    #       右侧「统计（剔重后）」是「剔除重复票据后」，两者天生不等；
+    #       用户拿合计行去对统计块，永远对不上，只会怀疑程序算错。
+    #    ② 「住院天数」列更没法合计：行级是每票自身天数，跨票/跨患者去重后
+    #       总天数会**小于**该列之和（5+9+9=23 而总住院天数是 14），
+    #       写 SUM 必错，写静态值又和上面那行「合计」语义冲突。
+    #    ③ 张数、金额、天数、次数现在全部收敛到右侧两块（左块剔重后 / 右块重复份），
+    #       口径单一、逐项可核对，不需要底部再来一行。
+    #    ⇒ 用户要求「任何场景、数据量、输出格式下都不再输出合计行」，此处即唯一出口；
+    #      不要再按 `last + 1` 追加行，也不要恢复 SUM 汇总行。
+    #    `last` 仍是**最后一个数据行**，两个统计块的 SUMIF / COUNTIF 区间只覆盖数据行。
     last = ws.max_row
-    if last >= 2:
-        # 合计行：各金额列分别求和
-        total_row = [""] * ncols
-        # 「合计」写在「文件名」列（序号列留空，免得跟序号混在一起）
-        total_row[col_of["文件名"] - 1] = "合计"
-        for f in money_fields:
-            L = col_letter[f]
-            total_row[col_of[f] - 1] = f"=SUM({L}2:{L}{last})"
-        # 合计行的住院天数＝**去重后**全表天数，写静态值。
-        # ⚠️ 绝不能写 =SUM(住院天数列)：跨票/跨患者去重后，合计会**小于**行级之和
-        #    （本批 5+9=14 只是碰巧相等）；一旦出现同日住院或票内多区间重叠，
-        #    SUM 立刻偏大。这里必须用 _inpatient_stats 算好的 total_days。
-        if kept_cnt:
-            total_row[col_of[_DAYS_FIELD] - 1] = total_days
-        ws.append(total_row)
-        for c in range(1, ncols + 1):
-            cell = ws.cell(row=ws.max_row, column=c)
-            cell.font = Font(bold=True)
-            cell.border = _SUMMARY_BORDER
-            cell.alignment = _SUMMARY_CENTER
-            cell.fill = PatternFill("solid", fgColor="DDEBF7")
-        for f in money_fields:
-            ws.cell(row=ws.max_row, column=col_of[f]).number_format = _MONEY_FMT
-        ws.cell(row=ws.max_row, column=col_of[_DAYS_FIELD]).number_format = "0"
 
     # ---- 两个统计块（列号由数据列数推算；行号先按标签顺序算好，再拼公式）----
     stat_vcol = get_column_letter(stat_val_col)
@@ -1352,12 +1343,7 @@ def _write_summary_excel(rows, out_path, include_cond=(), detail=False, log=prin
     for i, v in enumerate(right_values):
         cache[f"{dup_vcol}{stat_first_row + i}"] = (
             round(v, 2) if isinstance(v, float) else v, False)
-    if last >= 2:                                     # 合计行照旧：明细列全部求和（不剔重）
-        total_row_idx = last + 1
-        cache[f"{amount_col}{total_row_idx}"] = (
-            round(_col_sum(rows, _AMOUNT_FIELD), 2), False)
-        for f in deduct_fields:
-            cache[f"{col_letter[f]}{total_row_idx}"] = (round(_col_sum(rows, f), 2), False)
+    # 注：不再有「合计行」的缓存值 —— 该行已取消（见上面的说明）。
 
     # 明细 sheet 必须在 save **之前**建：openpyxl 的活动 sheet 顺序即写入顺序，
     # 后建也只会追加到末尾，但 save 之后 workbook 已落盘、再改就得重开。
