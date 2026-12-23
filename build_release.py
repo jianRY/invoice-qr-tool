@@ -1081,7 +1081,9 @@ def publish(new_tag, token, prerelease=False, ledger=None):
         #    现在：① 临时名上传 → ② 旧附件改名让位（不是删除）→ ③ 新附件改正式名
         #    → ④ 才删旧的。任何一步失败，旧附件都还在（只是名字变了）。
         tmp_name = fn + ".uploading"
-        url = "{}?name={}&label={}".format(upload_url, quote(tmp_name), quote(tmp_name))
+        # ⚠️ 只传 name、不传 label：上传后改名的 PATCH 只改 name，若这里顺手把 label
+        #    写成临时名，网页 Release 页会一直显示 xxx.uploading（label 残留）。
+        url = "{}?name={}".format(upload_url, quote(tmp_name))
         try:
             st, resp = api("POST", url, token, raw=raw, ctype=ctype)
         except Exception as e:  # noqa: BLE001
@@ -1097,12 +1099,15 @@ def publish(new_tag, token, prerelease=False, ledger=None):
         old_id = existing.get(fn)
         if old_id:
             st_old, _ = api("PATCH", "https://api.github.com/repos/{}/{}/releases/assets/{}".format(
-                OWNER, REPO, old_id), token, json_data={"name": fn + ".old"})
+                OWNER, REPO, old_id), token,
+                json_data={"name": fn + ".old", "label": fn + ".old"})
             if st_old not in (200, 201):
                 raise RuntimeError("旧附件改名失败（HTTP {}）：{} 仍以原名存在，线上不受影响。"
                                    .format(st_old, fn))
+        # name 与 label 一并写正式名：Release 网页展示的是 label（历史遗留的
+        # xxx.uploading 就是这么来的），只改 name 会让页面一直显示临时名。
         st_new, _ = api("PATCH", "https://api.github.com/repos/{}/{}/releases/assets/{}".format(
-            OWNER, REPO, new_id), token, json_data={"name": fn})
+            OWNER, REPO, new_id), token, json_data={"name": fn, "label": fn})
         if st_new not in (200, 201):
             raise RuntimeError("新附件改名失败（HTTP {}）：旧附件仍在（临时名），线上不受影响。"
                                .format(st_new))
