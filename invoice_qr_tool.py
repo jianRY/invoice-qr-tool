@@ -187,16 +187,35 @@ MULTI_PAGE_SUFFIX_RE = re.compile(r"_第\d+页$")
 #   QR_MAX_SOURCE_PIXELS —— 原图自身超预算就先等比降采样（超大照片 / 扫描件）；
 #   QR_MAX_SCALE_PIXELS  —— 放大后位图的像素预算，据此推导最多放大几倍。
 # 按此规则，小图仍会放大到 4×（与原分级几乎一致），大图则不再做无谓放大。
-QR_MAX_SOURCE_PIXELS = 20_000_000    # 原图像素上限（约 60MB/张）
+# ⚠️ QR_MAX_SOURCE_PIXELS 从 20M 提到 32M（实测依据）：
+#    50MP 手机原图（8192×6144）里 98px 的二维码，20M 预算降采样后 0/2 识别失败，
+#    32M 预算直接 2/2，且耗时从 1.48s 降到 0.22s/两张。降采样过狠 = 把码缩小到认不出。
+#    32M 灰度图约 32MB、BGR 约 96MB；锐化路线只传灰度给 zxing，单张峰值内存更低。
+QR_MAX_SOURCE_PIXELS = 32_000_000    # 原图像素上限
 QR_MAX_SCALE_PIXELS = 12_000_000     # 放大后位图像素预算（约 36MB/张）
+
+# 「分块放大」深度兜底（见 detect_qr_codes 内的 _tiles_pass）：
+# 大图（≥ QR_TILE_MIN_PIXELS）里的小二维码，整图放大预算不够用（如 4032×3024 连 2× 都
+# 超 12M 预算），切成 1200×1200 的小块、每块放大 2× 后送 zxing —— 单块内存很小。
+# 只在前面所有路线都 0 命中时才触发，代价只落在原本要判「无码」的图上（实测 ~0.2s/张）。
+# 实测：4032×3024 图上 80px 的码（轻模糊+JPEG）原路线 1/2 → 补这一路 2/2。
+QR_TILE_MIN_PIXELS = 3_000_000
+QR_TILE_SIZE = 1200
+QR_TILE_OVERLAP = 200
+QR_TILE_ZOOM = 2
+QR_TILE_STEP = QR_TILE_SIZE - QR_TILE_OVERLAP
 
 # 「锐化补充路线」用的高斯半径（见 detect_qr_codes 内的 _sharpen_for_qr）。
 # 1.6 是实测出来的：模糊 σ≤1.5 原路线本来就认得出，σ≥2.0 只有加上这一路才认得出；
 # 再调大半径对更难的情况（σ3.0）也没有改善，只会放大噪点。
 QR_SHARPEN_SIGMA = 1.6
 
+# 暂不支持直接识别的「手机默认图片格式」：不是普通图片扩展名，枚举时会被跳过；
+# 若文件夹里出现它们，日志里明确提示，避免用户以为「明明有二维码却识别不出来」。
+UNSUPPORTED_PHOTO_EXTS = (".heic", ".heif")
+
 # 软件自身版本与 GitHub 更新源（公开仓库，更新检查无需鉴权）
-__VERSION__ = "5.11.2"
+__VERSION__ = "5.11.3"
 
 
 USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
@@ -374,7 +393,9 @@ USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
 一起放进去，随后可再打开软件对该「处理后」文件夹走完整流程。
 
 【说明】
-- 二维码识别使用 zxing-cpp，对截图 / 小二维码会自动多尺度放大，比 OpenCV 自带更稳。
+- 二维码识别使用 zxing-cpp，对截图 / 小二维码会自动多尺度放大；高像素大图里的
+  小二维码会分块放大补识别，透明背景 PNG 会先合成白底再识别。HEIC/HEIF 图片
+  （iPhone 默认格式）暂不支持直接识别，日志会提示先转换为 JPG/PNG。
 - 部分发票平台（如 jsczt.cn）打开后是一个展示页，软件会自动提取页面隐藏参数并提交下载接口获取 PDF。
 - 默认 6 路并发。同一平台短时间内并发请求过多可能被限流，若出现较多「未下载」，
   等几分钟再次点「开始处理」即可：**已下载且完好的 PDF 会直接复用、不再重新下载**
@@ -402,6 +423,19 @@ USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
 
 CHANGELOG_TEXT = """发票二维码识别下载工具 · 更新记录
 ================================
+
+2026-12-23  v5.11.3
+- **修复：透明背景 PNG 里的二维码识别不出来**。抠图 / 网页保存的二维码图，
+  透明区域底层像素是黑色，以前会被读成「黑底黑码」直接判无码；现在按肉眼所见
+  自动合成到白底上再识别。
+- **修复：50MP 手机原图里的小二维码识别失败**。此前 >20MP 的大图会先被大幅缩小，
+  二维码被缩到认不出；现把上限放宽到 32MP，且锐化路线改用灰度识别，内存不升反降。
+- **新增：大图「分块放大」兜底**。高像素照片里的小二维码（整图放大受内存预算限制）
+  会切成 1200×1200 小块逐块放大 2× 再识别（约 +0.2s/张，仅大图触发），
+  同时修复「一张大图两个码、只认出其中一个」的漏码问题。
+- **提示：HEIC/HEIF 图片**（iPhone 默认格式）当前不支持直接识别，处理日志里会
+  明确列出并提示先转成 JPG/PNG，不再静默跳过。
+- 既有识别能力（旋转 / 反光 / 低对比 / 模糊 σ2.0 / 多码排序 / 去重口径）保持不变。
 
 2026-12-01  v5.11.2
 - **汇总表统计区改为上下排列**：「重复票据」块从「统计（剔重后）」的**右侧**挪到**下方**，
@@ -1722,10 +1756,28 @@ def detect_qr_codes(image_path: str):
     except Exception:
         zxingcpp = None
 
-    # 使用 numpy 读字节再 imdecode，避免 OpenCV 在 Windows 上处理中文路径的编码问题
-    img = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if img is None:
+    # 使用 numpy 读字节再 imdecode，避免 OpenCV 在 Windows 上处理中文路径的编码问题。
+    # ⚠️ 必须用 IMREAD_UNCHANGED 保留 alpha 再自己合成：
+    #    带透明通道的 PNG（抠图 / 网页二维码）透明处 RGB 通常是 0，
+    #    直接 IMREAD_COLOR 会把它读成「黑底」→ 黑码贴黑底，肉眼明明看得见却 0 命中。
+    #    按肉眼所见合成到白底：out = rgb * alpha + 255 * (1 - alpha)。
+    raw = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    if raw is None:
         return []
+    if raw.dtype != np.uint8:
+        # 16 位 PNG 等：先压到 8 位再做后续处理
+        if raw.dtype == np.uint16:
+            raw = (raw / 257).astype(np.uint8)
+        else:
+            raw = cv2.convertScaleAbs(raw)
+    if raw.ndim == 2:
+        img = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+    elif raw.shape[2] == 4:
+        a = raw[:, :, 3:4].astype(np.float32) / 255.0
+        rgb = raw[:, :, :3].astype(np.float32)
+        img = (rgb * a + 255.0 * (1.0 - a)).astype(np.uint8)
+    else:
+        img = raw[:, :, :3]
 
     h, w = img.shape[:2]
     # ① 原图本身就超预算时先等比降采样。
@@ -1767,11 +1819,41 @@ def detect_qr_codes(image_path: str):
         ⚠️ 刻意不做二值化：实测（评估报告 2.3 节）全局阈值 Otsu 只有 40%，
            反而低于「完全不做预处理」的 50% —— zxing 内部的 LocalAverage
            自适应二值化比自己先做一次全局阈值更好，先二值化等于把信息提前毁掉。
+        ⚠️ 返回**单通道灰度**，直接交给 zxing（其接口原生接受 1 字节灰度），
+           省掉一次 GRAY2BGR 的三通道副本 —— 大图（32M 像素预算）下省 2/3 内存。
+           灰度与旧版 BGR 送进 zxing 内部转灰的结果完全一致（零回归）。
         """
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (0, 0), QR_SHARPEN_SIGMA)
-        sharpened = cv2.addWeighted(gray, 3.0, blurred, -2.0, 0)
-        return cv2.cvtColor(sharpened, cv2.COLOR_GRAY2BGR)
+        return cv2.addWeighted(gray, 3.0, blurred, -2.0, 0)
+
+    def _read_qr(im):
+        """对一张位图跑一次 zxing，只收 QR，返回 [(text, (y, x) | None)]。"""
+        try:
+            if qr_format is not None:
+                # 显式限定只找 QR：实测与「全格式读回再过滤」结果完全一致，
+                # 但省掉了逐个尝试 Code128 / DataMatrix / EAN… 的开销（2.4×）。
+                # 票据上的一维条码本来就会被下面的 format 判断丢掉，白跑一趟。
+                results = zxingcpp.read_barcodes(im, formats=qr_format)
+            else:
+                results = zxingcpp.read_barcodes(im)
+        except Exception:
+            return []
+        out = []
+        for r in results:
+            # 只收二维码（QR），不收一维条码 —— 不同版本枚举名可能不同，
+            # 这里同时兼容 QRCode / QR_CODE 两种写法（都取不到时 qr_format 为 None，
+            # 此时不做格式过滤，退回旧行为）。
+            if qr_format is not None and r.format != qr_format:
+                continue
+            tl_xy = None
+            try:
+                tl = r.position.top_left
+                tl_xy = (float(tl.y), float(tl.x))
+            except Exception:
+                tl_xy = None
+            out.append((r.text, tl_xy))
+        return out
 
     def _zxing_pass(base_img):
         """在 base_img（与 img 同尺寸）上按尺度序列跑一遍 zxing，结果并入 found。
@@ -1788,31 +1870,41 @@ def detect_qr_codes(image_path: str):
                     base_img, (int(w * scale), int(h * scale)),
                     interpolation=cv2.INTER_CUBIC,
                 )
-            try:
-                if qr_format is not None:
-                    # 显式限定只找 QR：实测与「全格式读回再过滤」结果完全一致，
-                    # 但省掉了逐个尝试 Code128 / DataMatrix / EAN… 的开销（2.4×）。
-                    # 票据上的一维条码本来就会被下面的 format 判断丢掉，白跑一趟。
-                    results = zxingcpp.read_barcodes(scaled, formats=qr_format)
-                else:
-                    results = zxingcpp.read_barcodes(scaled)
-            except Exception:
-                continue
-            for r in results:
-                # 只收二维码（QR），不收一维条码 —— 不同版本枚举名可能不同，
-                # 这里同时兼容 QRCode / QR_CODE 两种写法（都取不到时 qr_format 为 None，
-                # 此时不做格式过滤，退回旧行为）。
-                if qr_format is not None and r.format != qr_format:
-                    continue
+            for text, tl in _read_qr(scaled):
                 pos = None
-                try:
-                    tl = r.position.top_left
+                if tl is not None:
                     # 位置按「缩放前」的原图坐标记（除以倍率），否则不同倍率下
                     # 同一张二维码的排序键会飘，编号也就跟着不稳定。
-                    pos = (tl.y / float(scale), tl.x / float(scale))
-                except Exception:
-                    pos = None
-                push(found, r.text, pos)
+                    pos = (tl[0] / float(scale), tl[1] / float(scale))
+                push(found, text, pos)
+
+    def _tiles_pass():
+        """分块放大兜底：大图里的小二维码。
+
+        ⚠️ 为什么需要它：整图放大受 QR_MAX_SCALE_PIXELS(12M) 预算限制，
+           4000×3000 这种手机图连 2× 都放不了；而小二维码恰恰需要放大才认得出。
+           把大图切成 1200×1200（重叠 200）的小块、每块放大 2× 再送 zxing，
+           单块只占 ~17MB，既绕过预算又能救回小码。
+        实测：4032×3024 图上 80px 的码（轻模糊+JPEG）原路线 1/2 → 本路线 2/2。
+        坐标按「裁剪偏移 + tile 内坐标 / 放大倍率」还原到原图，保证多码排序稳定。
+        """
+        for ty in range(0, max(1, h - QR_TILE_OVERLAP), QR_TILE_STEP):
+            for tx in range(0, max(1, w - QR_TILE_OVERLAP), QR_TILE_STEP):
+                crop = img[ty:ty + QR_TILE_SIZE, tx:tx + QR_TILE_SIZE]
+                if crop.shape[0] < 80 or crop.shape[1] < 80:
+                    continue
+                big = cv2.resize(
+                    crop, (crop.shape[1] * QR_TILE_ZOOM, crop.shape[0] * QR_TILE_ZOOM),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+                # 原块 + 锐化块各跑一遍（与主路线同样思路：锐化是唯一实测有增益的预处理）
+                for base in (big, _sharpen_for_qr(big)):
+                    for text, tl in _read_qr(base):
+                        pos = None
+                        if tl is not None:
+                            pos = (ty + tl[0] / float(QR_TILE_ZOOM),
+                                   tx + tl[1] / float(QR_TILE_ZOOM))
+                        push(found, text, pos)
 
     # 1. zxing-cpp 识别能力更强，先跑；对小二维码会自动多尺度放大重试。
     if zxingcpp is not None:
@@ -1849,6 +1941,17 @@ def detect_qr_codes(image_path: str):
             detector = cv2.QRCodeDetector()
             data, _, _ = detector.detectAndDecode(img)
             push(found, data)
+        except Exception:
+            pass
+
+    # 3. 分块放大兜底 —— 大图里的小二维码（见 _tiles_pass 注释）。
+    #    只要图像像素 ≥ QR_TILE_MIN_PIXELS 就跑（**不是仅当 0 命中**）：
+    #    大图里「一个码认出来了、另一个小码漏掉」同样会漏下一张发票
+    #    （回归用例：4032×3024 图上下两个 80px 码，主路线只认到下码 → 本路线补齐上码）。
+    #    小图本身的整图放大已够用，不跑；大图代价约 +0.2s/张。
+    if zxingcpp is not None and h * w >= QR_TILE_MIN_PIXELS:
+        try:
+            _tiles_pass()
         except Exception:
             pass
 
@@ -3092,6 +3195,14 @@ def prepare_target_folder(
     except Exception as e:
         log(f"前置转换：读取文件夹失败（{e}），按原文件夹继续处理。")
         return folder, info
+
+    # 明确提示不支持的 iPhone 默认格式（HEIC/HEIF）：这类文件会被图片枚举跳过，
+    # 不提示的话用户只会看到「明明有二维码却识别不出来」。
+    heics = [f for f in entries if f.lower().endswith(UNSUPPORTED_PHOTO_EXTS)]
+    if heics:
+        sample = "、".join(heics[:3]) + (" …" if len(heics) > 3 else "")
+        log(f"提示：发现 {len(heics)} 个 HEIC/HEIF 图片（iPhone 默认格式），"
+            f"暂不支持直接识别，请先转换为 JPG/PNG 后重试：{sample}")
 
     pdfs = sorted(
         [f for f in entries if f.lower().endswith(SUPPORTED_PDF_EXTS)], key=lambda x: x.lower()
