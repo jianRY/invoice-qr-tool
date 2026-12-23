@@ -813,6 +813,13 @@ def _changelog_section(tag):
         return None
     text = m.group(1)
     head = re.search(r"^\d{4}-\d{2}-\d{2}\s+" + re.escape(tag) + r"\s*$", text, re.M)
+    if not head and "-beta." in tag:
+        # 测试版的多轮发布（vX.Y.Z-beta.1 / beta.2 …）共用同一段更新说明：
+        # 精确匹配不到时，回退到同基版本的任意 -beta.N 段落，避免每发一版 beta
+        # 都要改标题。
+        base = tag.split("-beta.")[0]
+        head = re.search(r"^\d{4}-\d{2}-\d{2}\s+" + re.escape(base)
+                         + r"-beta\.\d+\s*$", text, re.M)
     if not head:
         return None
     tail = text[head.end():]
