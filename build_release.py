@@ -31,6 +31,17 @@
   python build_release.py --publish --force         # 即使版本号不高于线上也发布
   python build_release.py --skip-build   # 跳过 PyInstaller，直接对已有 dist/ 签名+发布
   python build_release.py --publish-only --version 4.7.1  # 已构建+签名，仅提交/打tag/发Release（不重签）
+  python build_release.py --beta --publish --version 5.12.0-beta.1  # 测试版：prerelease + 原生 tag 带 -beta.N 后缀
+  python build_release.py --beta --publish               # 测试版自动递增：beta.N → beta.N+1（首次从下一版本号起 -beta.1）
+
+测试分支（--beta，2026-12-23 新增）：
+  - 测试版只发在 GitHub **prerelease**，tag 形如 v5.12.0-beta.1。
+    GitHub 的 /releases/latest 不返回 prerelease ⇒ 正式用户的自动更新通道不受影响，
+    官网 website/ 也不改写（测试版不对外展示）。
+  - 版本比较只对「线上最新测试版」做；测试版基数必须高于线上稳定版（不能拿旧基数发测试版）。
+  - 发布基线记在 .last_beta_commit，不动 .last_release_commit（否则正式版会误判「无新提交」）。
+  - 客户端只解析前三段数字：测试版 5.12.0-beta.1 与正式 5.12.0 视为同版本，
+    测试版用户升正式版需手动装一次正式包 —— 已知且接受。
 
 版本号规则（三段式 X.Y.Z，tag 形如 v4.7.0；不再出现两段式 v4.7）：
   - 自动递增：读「上次发布提交..HEAD」的提交标题 ——
@@ -139,6 +150,8 @@ ASSET_DIR = os.path.join(ROOT, "outputs", "release_assets")
 WEBSITE_DIR = os.path.join(ROOT, "website")   # 官网静态页（宝塔脚本 git pull 后自动部署）
 VERSION_FILE = os.path.join(ROOT, "VERSION")
 LAST_RELEASE_COMMIT = os.path.join(ROOT, ".last_release_commit")
+# 测试分支（--beta）的发布基线：与稳定版分开记，互不干扰
+LAST_BETA_COMMIT = os.path.join(ROOT, ".last_beta_commit")
 # 代理：不再硬编码（2026-09-22 重构，见下方 pick_proxy 的说明）
 PROXY = None
 
@@ -241,7 +254,8 @@ def pick_proxy():
     return PROXY
 
 
-PROXY = pick_proxy()
+# 离线单测（只测 beta tag / 版本逻辑）不想等网络探测时代理探测可设 IQR_NO_PROXY_PROBE=1 跳过
+PROXY = None if os.environ.get("IQR_NO_PROXY_PROBE") else pick_proxy()
 
 
 
@@ -279,6 +293,54 @@ def normalize_ver(text):
     while len(nums) < 3:
         nums.append(0)
     return tuple(nums)
+
+
+# ---------------- 测试分支（beta）版本号 ----------------
+# tag 形如 v5.12.0-beta.1：**必须带 `-beta.N` 后缀**，Release 标 prerelease。
+# GitHub 的 /releases/latest 不返回 prerelease ⇒ 正式用户收不到测试版。
+BETA_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)-beta\.(\d+)$")
+
+
+def parse_beta_tag(text):
+    """'v5.12.0-beta.1' / '5.12.0-beta.1' -> ((5, 12, 0), 1)；格式不符返回 None。"""
+    m = BETA_TAG_RE.match(str(text or "").strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))), int(m.group(4))
+
+
+def fmt_beta_tag(key):
+    base, n = key
+    return "v{}.{}.{}-beta.{}".format(base[0], base[1], base[2], n)
+
+
+def normalize_beta_input(text):
+    """--beta 模式的 --version 输入：只接受 X.Y.Z-beta.N（可带 v 前缀），否则报错。"""
+    key = parse_beta_tag(text)
+    if not key:
+        raise ValueError(
+            "测试版版本号必须形如 X.Y.Z-beta.N（如 5.12.0-beta.1），收到：{!r}".format(text))
+    return fmt_beta_tag(key)
+
+
+def next_beta_tag(local_ver, latest_stable_tag):
+    """自动推导下一个测试版 tag，返回 (tag, 依据)。
+
+    · 本地 VERSION 已是 X.Y.Z-beta.N ⇒ 同基数序号 +1；
+    · 否则以线上稳定版（无则本地版本）为基数，按待发布提交类型递增后从 -beta.1 起：
+      含 feat 升次版本位 / 否则只升修订位 —— 与正式版规则一致。
+    """
+    key = parse_beta_tag(local_ver)
+    if key:
+        return fmt_beta_tag((key[0], key[1] + 1)), "本地 VERSION 已是测试版 → 序号 +1"
+    base = parse_ver(latest_stable_tag)
+    if base == (0, 0, 0):
+        base = parse_ver(local_ver)      # 线上没稳定版记录时退回本地版本
+    if base != (0, 0, 0):
+        nb, why = bump_auto(base)
+    else:
+        nb, why = bump_minor((0, 0, 0)), "无版本记录 → 从 0.1.0 起"
+    return fmt_beta_tag((nb, 1)), why
 
 
 # 提交标题里出现这些词 = 功能更新（升次版本位）；其余一律只升修订位
@@ -595,6 +657,35 @@ def latest_release_tag(token):
         "确需覆盖线上同名版本请用 --force。".format(status))
 
 
+def latest_beta_tag(token):
+    """线上最新的**测试版**（prerelease 且 tag 匹配 X.Y.Z-beta.N）tag；没有则 None。
+
+    与 latest_release_tag 一样：探测失败必须抛异常，不能压成 None
+    （否则「测试版不高于线上最新」的护栏恒为假，旧 beta 能覆盖新 beta）。
+    """
+    url = "https://api.github.com/repos/{}/{}/releases?per_page=100".format(OWNER, REPO)
+    try:
+        status, data = api("GET", url, token)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(
+            "查询线上最新测试版失败（{}）。探测失败 ≠ 没发过测试版，已中止；"
+            "确需覆盖请用 --force。".format(e))
+    if status == 200 and isinstance(data, list):
+        best = None
+        for rel in data:
+            if not isinstance(rel, dict) or not rel.get("prerelease") or rel.get("draft"):
+                continue
+            key = parse_beta_tag(rel.get("tag_name"))
+            if key and (best is None or key > best):
+                best = key
+        return fmt_beta_tag(best) if best else None
+    if status == 404:
+        return None
+    raise RuntimeError(
+        "查询线上最新测试版失败（HTTP {}）。探测失败 ≠ 没发过测试版，已中止；"
+        "确需覆盖请用 --force。".format(status))
+
+
 def repo_private(token):
     try:
         status, data = api("GET", "https://api.github.com/repos/{}/{}".format(OWNER, REPO), token)
@@ -906,7 +997,15 @@ def update_website(new_tag):
 
 
 # ---------------- 发布 ----------------
-def publish(new_tag, token):
+def publish(new_tag, token, prerelease=False, ledger=None):
+    """推送分支与 tag、创建/刷新 Release 并上传附件。
+
+    prerelease=True（测试分支 --beta）：Release 标为预发布，GitHub 的
+      /releases/latest 不会返回它 ⇒ 正式用户的自动更新通道不受影响。
+    ledger：发布基线文件，默认 LAST_RELEASE_COMMIT；测试版传 LAST_BETA_COMMIT，
+      与稳定版基线分开记（否则正式版发版会被「相对上次发布无新提交」误拦）。
+    """
+    ledger = ledger or LAST_RELEASE_COMMIT
     # 1) 仓库公开（匿名读取 Release 需要）
     if repo_private(token):
         api("PATCH", "https://api.github.com/repos/{}/{}".format(OWNER, REPO), token,
@@ -934,14 +1033,15 @@ def publish(new_tag, token):
         release_id = data["id"]
         upload_url = data.get("upload_url", "").split("{")[0]
         print("[发布] 复用已有 Release {} (HTTP {})".format(new_tag, status))
-        # 重跑 / 补传附件时同步刷新正文，避免线上还是上次的旧文案
-        st_b, _ = api("PATCH", rel_url + "/" + str(release_id), token, json_data={"body": body})
+        # 重跑 / 补传附件时同步刷新正文与预发布标记，避免线上还是上次的旧状态
+        st_b, _ = api("PATCH", rel_url + "/" + str(release_id), token,
+                      json_data={"body": body, "prerelease": prerelease})
         print("[发布] 正文已刷新 (HTTP {})".format(st_b))
     else:
         status, data = api(
             "POST", rel_url, token,
             json_data={"tag_name": new_tag, "name": "发票二维码识别下载工具 " + new_tag,
-                       "body": body, "draft": False, "prerelease": False},
+                       "body": body, "draft": False, "prerelease": prerelease},
         )
         release_id = data.get("id")
         upload_url = data.get("upload_url", "").split("{")[0]
@@ -1014,7 +1114,7 @@ def publish(new_tag, token):
     # 5) 记录已发布提交
     # 该文件不入库（.gitignore），所以通常没有可提交的内容；只有确实产生了新提交才推送。
     # 否则代理抖动时这次多余的 push 会让「已经发布成功」的流程以非 0 退出，很容易被误判成发版失败。
-    with open(LAST_RELEASE_COMMIT, "w", encoding="utf-8") as f:
+    with open(ledger, "w", encoding="utf-8") as f:
         f.write(head_commit() + "\n")
     git("add", "-A", check=False)
     guard_staged("发布基线提交")
@@ -1027,7 +1127,8 @@ def publish(new_tag, token):
             print("       " + str(e).replace("\n", "\n       "))
     else:
         print("[发布] 无新增提交需要推送（发布基线文件不入库）。")
-    print("[发布] 完成。地址：https://github.com/{}/{}/releases/tag/{}".format(OWNER, REPO, new_tag))
+    print("[发布] 完成。地址：https://github.com/{}/{}/releases/tag/{}"
+          "{}".format(OWNER, REPO, new_tag, "（预发布 / 测试版）" if prerelease else ""))
 
 
 # ---------------- 主流程 ----------------
@@ -1037,6 +1138,7 @@ def main():
     force = "--force" in args
     skip_build = "--skip-build" in args
     publish_only = "--publish-only" in args
+    beta = "--beta" in args
     ver_override = None
     if "--version" in args:
         i = args.index("--version")
@@ -1062,31 +1164,83 @@ def main():
         print("[护栏] 线上版本探测失败，已中止发版（确需覆盖线上同名版本请用 --force）。")
         return
 
-    # 目标版本：显式指定 > 自动在线上最新版基础上 +1（满足“版本号按实际情况新增”）
-    if ver_override:
-        new_v = normalize_ver(ver_override)
-        print("[版本] 手动指定 {} -> {}".format(ver_override, fmt_ver(new_v)))
-    elif do_publish and latest_v > (0, 0, 0):
-        new_v, why = bump_auto(latest_v)
-        print("[版本] 自动递增 {} -> {}".format(latest, fmt_ver(new_v)))
-        print("[版本] 依据:", why)
-    else:
-        new_v = local_v if local_v > (0, 0, 0) else (0, 0, 1)
-    new_tag = fmt_ver(new_v)
-    print("目标版本:", new_tag, "| 线上最新:", latest or "(未知)")
+    # 发布基线文件：稳定版与测试版各记各的，互不覆盖
+    ledger = LAST_BETA_COMMIT if beta else LAST_RELEASE_COMMIT
 
-    # 自动化效率：相对上次发布无新提交则直接跳过（不构建）
-    if do_publish:
-        last = (open(LAST_RELEASE_COMMIT, encoding="utf-8").read().strip()
-                if os.path.exists(LAST_RELEASE_COMMIT) else "")
-        if last and head_commit() == last and not force:
-            print("[护栏] 相对上次发布无新提交，跳过（无需构建/发布）。")
+    if beta:
+        # ---- 测试分支（--beta）：tag 形如 v5.12.0-beta.1，Release 标 prerelease ----
+        latest_beta = None
+        beta_failed = False
+        if do_publish:
+            try:
+                latest_beta = latest_beta_tag(token)
+            except RuntimeError as e:
+                beta_failed = True
+                print("[护栏] ⚠ " + str(e))
+        if do_publish and beta_failed and not force:
+            print("[护栏] 线上测试版探测失败，已中止发版（确需覆盖请用 --force）。")
             return
-        # 安全护栏：目标版本不高于线上最新则拒绝发布（防止旧代码覆盖新版）
-        if not force and new_v <= latest_v:
-            print("[护栏] 目标版本 {} 不高于线上最新 {}，跳过发布。"
-                  "如需覆盖请用 --force 或先 --version 指定更高版本。".format(new_tag, latest))
-            return
+        if ver_override:
+            try:
+                new_tag = normalize_beta_input(ver_override)
+            except ValueError as e:
+                print("[错误] " + str(e))
+                return
+            print("[版本] 手动指定测试版 {} -> {}".format(ver_override, new_tag))
+        else:
+            new_tag, why = next_beta_tag(read_version(), latest)
+            print("[版本] 自动推导测试版 -> {}".format(new_tag))
+            print("[版本] 依据:", why)
+        beta_key = parse_beta_tag(new_tag)
+        new_v = beta_key[0]
+        print("目标版本:", new_tag, "| 线上稳定版:", latest or "(未知)",
+              "| 线上测试版:", latest_beta or "(无)")
+        if do_publish:
+            last = (open(ledger, encoding="utf-8").read().strip()
+                    if os.path.exists(ledger) else "")
+            if last and head_commit() == last and not force:
+                print("[护栏] 相对上次测试版发布无新提交，跳过（无需构建/发布）。")
+                return
+            if not force:
+                # 测试版基数必须高于线上稳定版：不能拿已发布的稳定版本号再发测试版
+                if latest_v > (0, 0, 0) and new_v <= latest_v:
+                    print("[护栏] 测试版基数 {} 不高于线上稳定版 {}，跳过发布。"
+                          "测试版必须建立在比稳定版更新的基数上（如 {}-beta.1）。"
+                          .format(fmt_ver(new_v), latest,
+                                  fmt_ver(bump_patch(latest_v))[1:]))
+                    return
+                lb = parse_beta_tag(latest_beta) if latest_beta else None
+                if lb and beta_key <= lb:
+                    print("[护栏] 测试版 {} 不高于线上最新测试版 {}，跳过发布。"
+                          "如需覆盖请用 --force 或先 --version 指定更高序号。"
+                          .format(new_tag, latest_beta))
+                    return
+    else:
+        # 目标版本：显式指定 > 自动在线上最新版基础上 +1（满足“版本号按实际情况新增”）
+        if ver_override:
+            new_v = normalize_ver(ver_override)
+            print("[版本] 手动指定 {} -> {}".format(ver_override, fmt_ver(new_v)))
+        elif do_publish and latest_v > (0, 0, 0):
+            new_v, why = bump_auto(latest_v)
+            print("[版本] 自动递增 {} -> {}".format(latest, fmt_ver(new_v)))
+            print("[版本] 依据:", why)
+        else:
+            new_v = local_v if local_v > (0, 0, 0) else (0, 0, 1)
+        new_tag = fmt_ver(new_v)
+        print("目标版本:", new_tag, "| 线上最新:", latest or "(未知)")
+
+        # 自动化效率：相对上次发布无新提交则直接跳过（不构建）
+        if do_publish:
+            last = (open(ledger, encoding="utf-8").read().strip()
+                    if os.path.exists(ledger) else "")
+            if last and head_commit() == last and not force:
+                print("[护栏] 相对上次发布无新提交，跳过（无需构建/发布）。")
+                return
+            # 安全护栏：目标版本不高于线上最新则拒绝发布（防止旧代码覆盖新版）
+            if not force and new_v <= latest_v:
+                print("[护栏] 目标版本 {} 不高于线上最新 {}，跳过发布。"
+                      "如需覆盖请用 --force 或先 --version 指定更高版本。".format(new_tag, latest))
+                return
 
     # 版本号闸门：打包前必须把 __VERSION__ 同步成目标版本（幂等）。
     # 放在构建之前 —— 否则 exe 里装的是旧版本号，用户侧会陷入「反复提示更新」。
@@ -1123,11 +1277,15 @@ def main():
     print("[版本] 构建后核对通过：产物内含版本号 {}".format(_got))
 
     make_assets(new_tag)
-    update_website(new_tag)   # 同步官网版本数据（宝塔脚本拉取后展示的新版网页）
+    if beta:
+        # 测试版不得改写官网数据：website/ 只展示稳定版，由正式发布同步
+        print("[网页] 测试版跳过官网同步（website/ 保持稳定版数据不变）")
+    else:
+        update_website(new_tag)   # 同步官网版本数据（宝塔脚本拉取后展示的新版网页）
 
     if do_publish:
         # 仅当有新提交才发布
-        last = open(LAST_RELEASE_COMMIT, encoding="utf-8").read().strip() if os.path.exists(LAST_RELEASE_COMMIT) else ""
+        last = open(ledger, encoding="utf-8").read().strip() if os.path.exists(ledger) else ""
         if last and head_commit() == last and not force:
             print("[护栏] 相对上次发布无新提交，跳过发布。")
             return
@@ -1152,7 +1310,7 @@ def main():
                         (r.stderr or "").strip()[-800:], dirty[-800:]))
             print("[提交] 工作区无变化，跳过提交（沿用当前 HEAD 发版）")
         git("tag", new_tag)        # tag 失败必须中止：否则 Release 会指向旧提交
-        publish(new_tag, token)
+        publish(new_tag, token, prerelease=beta, ledger=ledger)
     else:
         print("\n[本地验证完成] 未执行发布（需要 --publish）。产物与签名均已就绪。")
 

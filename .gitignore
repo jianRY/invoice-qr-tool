@@ -31,6 +31,7 @@ outputs/
 # ---- 敏感/自动生成（不入库） ----
 .github_token
 .last_release_commit
+.last_beta_commit
 # 用户设置（源码运行时生成在程序目录；打包后在 exe 目录，属用户本地数据）
 settings.json
 settings.json.tmp
