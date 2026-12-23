@@ -215,7 +215,7 @@ QR_SHARPEN_SIGMA = 1.6
 UNSUPPORTED_PHOTO_EXTS = (".heic", ".heif")
 
 # 软件自身版本与 GitHub 更新源（公开仓库，更新检查无需鉴权）
-__VERSION__ = "5.11.3"
+__VERSION__ = "5.11.3-beta.1"
 
 
 USAGE_TEXT = f"""发票二维码识别下载工具 · 使用说明
