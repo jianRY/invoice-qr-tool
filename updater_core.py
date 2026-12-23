@@ -72,9 +72,11 @@ __all__ = [
     "parse_version", "version_greater", "strip_md",
     "is_github_url", "mirror_variants", "source_label", "src_rank",
     "is_mirror", "build_download_sources", "probe_speed", "rank_sources",
+    "MIRROR_PREFIXES", "META_MIRROR_PREFIXES", "API_MIRROR_PREFIXES",
     "is_trusted_meta_url", "is_downloadable", "looks_like_exe",
     "file_sha256", "sha256_from_notes",
     "http_json", "fetch_latest_release", "fetch_update_info",
+    "cross_check_mirror_meta",
     "api_url_candidates", "resolve_ssl_context",
     "install_state_proxy", "STATE_PROXY_NAMES",
     "is_frozen", "base_stem", "old_version_pattern", "old_version_pattern_multi",
@@ -89,7 +91,7 @@ __all__ = [
 ]
 
 # 内核版本号：改动内核后 +1，同步脚本据此判断副本是否过期。
-CORE_VERSION = "1.3.0"
+CORE_VERSION = "1.4.1"
 
 # ---------------- 常量 ----------------
 UA = (
@@ -112,6 +114,25 @@ MIRROR_PREFIXES = (
 #    常量保留只为兼容旧调用方（接口统一契约要求它存在），**不要再拿来拼 URL**。
 #    exe **字节**的下载仍然走 MIRROR_PREFIXES 那批镜像。
 API_MIRROR_PREFIXES = ("https://gh-proxy.com/",)
+
+# 可用于**读取 update.json 元数据**的镜像（按顺序尝试）。
+#
+# ⚠️⚠️ 这里把 S-2 那条「元数据不走镜像」的红线**显式放开**了，但只对
+#    显式设置 `mirror_meta_first=True` 的项目生效（目前只有「法院文书下载器」）。
+#    其余三个项目默认 False ⇒ 行为逐字节不变。
+#
+# 为什么放开（2026-12-03，项目所有者拍板）：国内直连 github.com 常常超时，
+#    「检查更新」因此长期失败；而镜像转发的是同一份 Release 附件，
+#    内容是字节级透传。代价必须写清楚：**镜像若被投毒，可以同时改写 exe 地址
+#    与 sha256，sha256 校验就挡不住**。所以：
+#      · 只列**实测**能取元数据的镜像（ghproxy.net 对元数据返回 500，别放进来白等）；
+#      · 日志必须写明「元数据经加速镜像获取」，让用户知道这次校验值的来源；
+#      · sha256 强制、MZ 头校验、scheme 白名单**一条都不放松**。
+#    这一段的取舍是「可用性 > 第三方投毒风险」，不是「校验可以省」。
+META_MIRROR_PREFIXES = (
+    "https://gh-proxy.com/",   # 附件 200、api.github.com 也 200（实测）
+    "https://ghfast.top/",     # 附件 200、api.github.com 403（只作附件转发）
+)
 
 PROBE_BYTES = 256 * 1024        # 探测读取的字节数（探活，不是精确测速）
 PROBE_TIMEOUT = 3               # 单源探测最长等待秒数
@@ -159,6 +180,15 @@ class UpdaterConfig(object):
                     True  = 缺校验值就拒绝自动更新（安全基线，推荐）。
                     False = 老项目的老行为（缺值时跳过校验）。
     extra_meta_urls 额外的元数据地址（url, 标签），排在推导出来的候选之前。
+    mirror_meta_first 元数据是否优先走加速镜像（默认 False）。
+                    True = 镜像 → GitHub 主站 → 自有站 → API 兜底；
+                    False = 旧行为（GitHub 主站 → 自有站 → API）。
+                    ⚠️ 打开它意味着接受「镜像可改写元数据」的风险，
+                    详见 META_MIRROR_PREFIXES 上方那段说明。
+    meta_mirrors    元数据镜像前缀（默认 META_MIRROR_PREFIXES）。
+    cross_check_mirror_meta 镜像来源的元数据是否必须与可信源交叉核验（默认 False）。
+    cross_check_strict 核验取不到可信值时是否拒绝该来源（默认 True）。
+    cross_check_timeout 核验请求超时（秒，默认 10）。
     """
 
     def __init__(self, **kw):
@@ -184,6 +214,28 @@ class UpdaterConfig(object):
         #    同步清理，调用方返回时旧版文件已清干净）。
         self.settle_background = bool(kw.get("settle_background", False))
         self.extra_meta_urls = list(kw.get("extra_meta_urls") or [])
+        # ---- 元数据源顺序（2026-12-03 新增，默认关闭 = 旧行为）----
+        # mirror_meta_first=True 时，检查更新的尝试顺序变为：
+        #   ① 元数据镜像（meta_mirrors，逐个试） → ② GitHub 主站（Release 附件）
+        #   → ③ 自有站 update.json → ④ GitHub API 兜底
+        # 任一步成功即停（check_update 里 return）。全部失败/超时才继续。
+        # ⚠️ 为什么做成开关而不是直接改顺序：四个项目共用本内核，
+        #    另外三个项目没有这个诉求、也不该被扩大信任边界。
+        self.mirror_meta_first = bool(kw.get("mirror_meta_first", False))
+        self.meta_mirrors = tuple(kw.get("meta_mirrors") or META_MIRROR_PREFIXES)
+        # ---- 镜像元数据的交叉核验（2026-12-05，堵 v2.19.0 放开的口子）----
+        # cross_check_mirror_meta=True 时：凡是**来自加速镜像**的 update.json，
+        # 都要再向可信源（api.github.com 的 assets[].digest、或备用站 update.json）
+        # 取一次 sha256 比对 —— 镜像要投毒就得同时骗过两个独立通道。
+        # ⚠️ 默认 False：只有显式开启的项目才付这次额外请求，其余项目行为不变。
+        self.cross_check_mirror_meta = bool(kw.get("cross_check_mirror_meta", False))
+        # cross_check_strict=True：核验取不到可信值时**宁可不用**这条结果（安全优先）。
+        # False：放行但标记 meta_verified=False，由调用方决定怎么提示。
+        # ⚠️ 默认 True。宽松模式等于把保护还给镜像，只在明确接受风险时改。
+        self.cross_check_strict = bool(kw.get("cross_check_strict", True))
+        # 交叉核验的请求超时（秒）。它比普通检查更耗时，但也不能太长：
+        # 检查更新是启动路径，卡住会让人以为程序没反应。
+        self.cross_check_timeout = int(kw.get("cross_check_timeout", 10) or 10)
         # ssl_context 由调用方注入（法院项目有 ssl_trust.py，其余项目没有）。
         # ⚠️ 可以传 **ssl.SSLContext 对象**，也可以传 **惰性构造的工厂函数**
         #    （法院项目传函数：_ssl_context()，避免每次请求都重读证书库）。
@@ -248,18 +300,26 @@ class UpdaterConfig(object):
 
 
 class UpdateInfo(object):
-    """一次检查更新的结果。四个项目的对外字典接口也由此派生。"""
+    """一次检查更新的结果。四个项目的对外字典接口也由此派生。
 
-    __slots__ = ("version", "notes", "download_urls", "sha256", "html_url", "source")
+    meta_verified 元数据的核验状态（只有开启了交叉核验的项目才有意义）：
+        None  = 不适用（来源本身可信，无需核验）
+        True  = 与官方源核验一致
+        False = 未经核验就放行了（宽松模式），或核验不可用
+    """
+
+    __slots__ = ("version", "notes", "download_urls", "sha256", "html_url", "source",
+                 "meta_verified")
 
     def __init__(self, version="", notes="", download_urls=None,
-                 sha256="", html_url="", source=""):
+                 sha256="", html_url="", source="", meta_verified=None):
         self.version = str(version or "").strip()
         self.notes = notes or ""
         self.download_urls = [u for u in (download_urls or []) if u]
         self.sha256 = (sha256 or "").strip().lower()
         self.html_url = html_url or ""
         self.source = source or ""
+        self.meta_verified = meta_verified
 
     def to_dict(self):
         """转成旧版 dict 形状（tag / download_url / download_urls …）。"""
@@ -272,6 +332,7 @@ class UpdateInfo(object):
             "sha256": self.sha256,
             "html_url": self.html_url,
             "source": self.source,
+            "meta_verified": self.meta_verified,
         }
 
     @property
@@ -414,8 +475,12 @@ def source_label(url, cfg=None):
     """给人看的源名，用于进度框显示。"""
     u = str(url or "")
     mirrors = (cfg.mirrors if cfg is not None else MIRROR_PREFIXES)
-    for p in mirrors:
-        if u.startswith(p):
+    # ⚠️ meta_mirrors 也要认：元数据镜像可能不在下载镜像表里（两套清单各自演进）。
+    #    只查 cfg.mirrors 的话，未登记的那个镜像会被下面的 is_github_url()
+    #    判成「GitHub 原站」——日志就变成「GitHub 原站 不可用」，
+    #    用户以为主站挂了，实际挂的是镜像（2026-12-03 实测踩到）。
+    for p in list(mirrors) + list(getattr(cfg, "meta_mirrors", ()) or ()):
+        if p and u.startswith(p):
             return "加速镜像 %s" % p.split("//")[1].strip("/")
     site = (cfg.site_base if cfg is not None else "")
     if site and u.startswith(site):
@@ -593,6 +658,16 @@ def is_trusted_meta_url(url, cfg=None):
         try:
             sp = urllib.parse.urlsplit(site)
             if host == (sp.hostname or "").lower() and sp.scheme.lower() == "https":
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    # 元数据镜像：仅当项目**显式**开启 mirror_meta_first 时放行。
+    # ⚠️ 这一条是给 http_json 的闸门用的：候选列表里放了镜像 URL，
+    #    闸门不放行就会被 ValueError 拦下，等于白排在最前面。
+    #    默认 False ⇒ 其余三个项目仍然拒绝镜像，S-2 基线在那儿保持原样。
+    if cfg is not None and getattr(cfg, "mirror_meta_first", False):
+        try:
+            if is_mirror(url, getattr(cfg, "meta_mirrors", None)):
                 return True
         except Exception:  # noqa: BLE001
             pass
@@ -820,15 +895,99 @@ def _parse_update_json(cfg, data, source):
                       source=source)
 
 
-def meta_candidates(cfg):
-    """检查更新的元数据候选源，按「可信源优先」排序。
+def _trusted_sha256(cfg, version, timeout=None):
+    """向**可信源**取「指定版本绿色版 exe」的 sha256。返回 (sha, 说明)。
 
-    顺序：
-      ① 项目自带的额外候选（extra_meta_urls）
-      ② Release 附件里的 update.json（与版本严格同步，自带 sha256）
+    取不到时 sha 为空串，说明里写清原因（日志直接用）。
+
+    ⚠️⚠️ 只走 api.github.com 与备用站，**绝不经过加速镜像** —— 否则就是
+       让被核验的一方给自己作证，整个交叉核验毫无意义。
+    ⚠️ 版本对不上时**不返回哈希**（哪怕备用站上有）：备用站本来就常滞后，
+       拿旧版本的哈希去比新版本，会把正常更新误判成篡改。
+    """
+    if timeout is None:
+        timeout = getattr(cfg, "cross_check_timeout", 10)
+    want = parse_version(version)
+
+    # ① GitHub API：取 latest，比对 tag 与 assets[].digest
+    try:
+        rel = fetch_latest_release(cfg, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        rel = None
+        api_err = _short_err(e)
+    else:
+        api_err = ""
+    if rel is not None:
+        if parse_version(rel.version) != want:
+            return "", "GitHub API 最新为 v%s，与清单 v%s 不同" % (rel.version, version)
+        if rel.sha256:
+            return rel.sha256.lower(), "GitHub API digest"
+        return "", "GitHub API 未给出 digest"
+    # ② 备用站：版本一致才比哈希
+    site = cfg.site_meta_url
+    if site and is_trusted_meta_url(site, cfg):
+        try:
+            d = http_json(site, timeout, cfg)
+            t = _parse_update_json(cfg, d, source_label(site, cfg))
+        except Exception as e:  # noqa: BLE001
+            return "", "GitHub API 不可用（%s），备用站也不可用（%s）" % (
+                api_err or "超时", _short_err(e))
+        if t is not None:
+            if parse_version(t.version) != want:
+                return "", "备用站为 v%s，与清单 v%s 不同" % (t.version, version)
+            if t.sha256:
+                return t.sha256.lower(), "备用站 update.json"
+            return "", "备用站 update.json 未给出 sha256"
+    return "", "GitHub API 不可用（%s），且未配置可用的备用源" % (api_err or "超时")
+
+
+def cross_check_mirror_meta(cfg, url, info, timeout=None):
+    """镜像来源的元数据是否可用。返回 (可用, 说明, 核验状态)。
+
+    核验状态：True = 已与可信源核对一致；False = 未经核验（宽松模式放行）；
+    None = 不适用（来源本身可信，或项目没开启核验）。
+
+    三种结局：
+      · 来源不是镜像 / 未开启核验 → 直接可用，**不产生任何额外请求**
+      · 与可信源一致 → 可用
+      · 不一致（版本对不上或哈希对不上）→ **不可用**，调用方应丢弃该源、试下一个
+      · 取不到可信值 → 严格模式不可用；宽松模式可用但标记「未核验」
+    """
+    if not getattr(cfg, "cross_check_mirror_meta", False):
+        return True, "", None
+    if not is_mirror(url, getattr(cfg, "meta_mirrors", None)):
+        return True, "", None
+
+    want = (getattr(info, "sha256", "") or "").strip().lower()
+    if not want:
+        return False, "清单里没有 sha256，无法核验", False
+
+    got, why = _trusted_sha256(cfg, getattr(info, "version", ""), timeout=timeout)
+    if got:
+        if got == want:
+            return True, "与 %s 一致" % why, True
+        return False, "sha256 与 %s 不一致" % why, False
+    if getattr(cfg, "cross_check_strict", True):
+        return False, why, False
+    return True, why, False
+
+
+def meta_candidates(cfg):
+    """检查更新的元数据候选源，**按固定优先级**排成有序列表。
+
+    顺序（`mirror_meta_first=True` 的项目）：
+      ⓪ 项目自带的额外候选（extra_meta_urls，显式指定，永远最前）
+      ① 加速镜像（meta_mirrors，按列表顺序逐个试）
+      ② GitHub 主站（Release 附件里的 update.json，与版本严格同步、自带 sha256）
       ③ 自有站上的 update.json（仅当该项目允许它当可信元数据源）
-    加速镜像**不在此列**：镜像同时给出 exe 与 sha256，被控就能两者一起换，
-    校验等于没有。镜像只用于下载 exe 字节。
+    顺序（默认，未开启 mirror_meta_first）：
+      ⓪ extra → ② GitHub 主站 → ③ 自有站（加速镜像**不在**候选里）
+
+    调用方 check_update() 按本列表**逐个尝试、成功即停**；请求失败、超时、
+    返回非 JSON 或解析不出新版本，才继续下一个。
+
+    ⚠️ 镜像入列是 2026-12-03 项目所有者拍板的取舍（原先按审计 S-2 一律排除）。
+       风险与约束写在 META_MIRROR_PREFIXES 上方，改动前先读那段。
     """
     out, seen = [], set()
 
@@ -842,6 +1001,12 @@ def meta_candidates(cfg):
         _add(u, label)
 
     rel = cfg.release_meta_url
+    if rel and getattr(cfg, "mirror_meta_first", False):
+        # ① 加速镜像：固定顺序，别打乱（gh-proxy 最稳，ghfast 只作附件转发）
+        for m in mirror_variants(rel, getattr(cfg, "meta_mirrors", None)):
+            if is_trusted_meta_url(m, cfg):
+                _add(m, source_label(m, cfg))
+
     if rel and is_trusted_meta_url(rel, cfg):
         _add(rel, source_label(rel, cfg))
 
@@ -857,10 +1022,33 @@ def meta_candidates(cfg):
     return out
 
 
+def _short_err(e):
+    """把网络异常压成一句人能看懂的话（写进日志，别糊一大坨 traceback）。"""
+    import socket
+    import urllib.error
+    if isinstance(e, socket.timeout):
+        return "超时"
+    if isinstance(e, urllib.error.HTTPError):
+        return "HTTP %s" % e.code
+    if isinstance(e, urllib.error.URLError):
+        r = getattr(e, "reason", None)
+        if isinstance(r, socket.timeout):
+            return "超时"
+        return "连接失败（%s）" % (str(r)[:60] or "网络不可达")
+    s = str(e).strip().splitlines()
+    return (s[0][:60] if s else type(e).__name__)
+
+
 def check_update(cfg, timeout=5, log_fn=None, allow_api_fallback=True):
     """取更新信息。返回 UpdateInfo 或 None。
 
-    取不到时**静默返回 None** —— 绝不因为检查更新把软件卡住。
+    **固定优先级、逐个尝试、成功即停**（顺序见 meta_candidates）：
+    元数据镜像（若开启）→ GitHub 主站 → 备用站 → （可选）GitHub API 兜底。
+
+    「成功」的定义 = 拿到的 JSON 能解析出版本号与至少一个下载地址；
+    一旦成功立即 return，**不再请求后面的源**。
+    失败/超时/HTTP 错误/内容不是有效 JSON → 记一行日志，换下一个源。
+    全部失败时**静默返回 None** —— 绝不因为检查更新把软件卡住或弹错误框。
     """
     def _log(m):
         try:
@@ -869,15 +1057,32 @@ def check_update(cfg, timeout=5, log_fn=None, allow_api_fallback=True):
         except Exception:  # noqa: BLE001
             pass
 
-    for url, source in meta_candidates(cfg):
+    cands = meta_candidates(cfg)
+    for url, source in cands:
         try:
             d = http_json(url, timeout, cfg)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            # 单源失败不影响整体：继续下一个（这是本函数的核心语义）
+            _log("· %s 不可用（%s），尝试下一个源" % (source, _short_err(e)))
             continue
-        info = _parse_update_json(cfg, d, source)
+        try:
+            info = _parse_update_json(cfg, d, source)
+        except Exception as e:  # noqa: BLE001
+            _log("· %s 返回的内容无法解析（%s），尝试下一个源"
+                 % (source, _short_err(e)))
+            continue
         if info:
+            # 镜像来源必须与可信源交叉核验（本项目开启；未开启的项目此处直接放行）
+            use, why, verified = cross_check_mirror_meta(cfg, url, info)
+            if not use:
+                _log("· %s 未采用（%s），尝试下一个源" % (source, why))
+                continue
+            if verified is not None:
+                info.meta_verified = verified
+                _log("✓ 镜像元数据已核验：%s" % why)
             _log("已从 %s 获取版本信息：v%s" % (source, info.version))
             return info
+        _log("· %s 返回的内容缺少版本号或下载地址，尝试下一个源" % source)
 
     if allow_api_fallback:
         try:
